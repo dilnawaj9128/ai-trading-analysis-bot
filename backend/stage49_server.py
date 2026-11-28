@@ -4,7 +4,7 @@ import argparse
 import os
 from http.server import ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from backend.stage48_api import (
     DEFAULT_STAGE46,
@@ -37,7 +37,7 @@ def static_asset(path):
 
 def make_dashboard_handler(stage46_dir=DEFAULT_STAGE46,
                            stage47_dir=DEFAULT_STAGE47, *,
-                           nifty_dir=NIFTY_DATA, upstox=None):
+                           nifty_dir=NIFTY_DATA, upstox=None, option_token=None):
     APIHandler = make_handler(stage46_dir, stage47_dir)
 
     class DashboardHandler(APIHandler):
@@ -45,6 +45,23 @@ def make_dashboard_handler(stage46_dir=DEFAULT_STAGE46,
             parsed = urlsplit(self.path)
 
             asset = static_asset(parsed.path)
+
+            if parsed.path == "/api/nifty-option/quote":
+                from backend.nifty_option_quote import OptionQuoteError, fetch_nifty_option_quote
+
+                try:
+                    params = parse_qs(parsed.query, strict_parsing=True, max_num_fields=3)
+                    keys = ("expiry", "strike", "side")
+                    if set(params) != set(keys) or any(len(params[key]) != 1 for key in keys):
+                        raise ValueError("Invalid parameters")
+                    quote = fetch_nifty_option_quote(option_token, **{key: params[key][0] for key in keys})
+                except ValueError:
+                    self.send_json(400, {"error": "EXPIRY_STRIKE_AND_SIDE_REQUIRED"})
+                except OptionQuoteError as exc:
+                    self.send_json(exc.status, {"error": exc.code, "ltp": None})
+                else:
+                    self.send_json(200, quote)
+                return
 
             if parsed.query and asset is None:
                 self.send_json(404, {"error": "NOT_FOUND"})
@@ -128,7 +145,8 @@ def main():
 
         upstox = UpstoxMinuteFeed(token)
     handler = make_dashboard_handler(
-        args.stage46_dir, args.stage47_dir, nifty_dir=args.nifty_dir, upstox=upstox
+        args.stage46_dir, args.stage47_dir, nifty_dir=args.nifty_dir, upstox=upstox,
+        option_token=token
     )
     server = ThreadingHTTPServer(
         ("127.0.0.1", args.port), handler
