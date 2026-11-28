@@ -46,21 +46,31 @@ def make_dashboard_handler(stage46_dir=DEFAULT_STAGE46,
 
             asset = static_asset(parsed.path)
 
-            if parsed.path == "/api/nifty-option/quote":
-                from backend.nifty_option_quote import OptionQuoteError, fetch_nifty_option_quote
+            if parsed.path in ("/api/nifty-option/quote", "/api/nifty-option/ladder"):
+                from backend.nifty_option_quote import (
+                    OptionQuoteError, fetch_nifty_option_ladder, fetch_nifty_option_quote,
+                )
 
+                ladder = parsed.path.endswith("/ladder")
+                keys = ("expiry", "strikes") if ladder else ("expiry", "strike", "side")
                 try:
-                    params = parse_qs(parsed.query, strict_parsing=True, max_num_fields=3)
-                    keys = ("expiry", "strike", "side")
+                    params = parse_qs(parsed.query, strict_parsing=True, max_num_fields=len(keys))
                     if set(params) != set(keys) or any(len(params[key]) != 1 for key in keys):
                         raise ValueError("Invalid parameters")
-                    quote = fetch_nifty_option_quote(option_token, **{key: params[key][0] for key in keys})
+                    values = {key: params[key][0] for key in keys}
+                    if ladder:
+                        result = fetch_nifty_option_ladder(
+                            option_token, expiry=values["expiry"], strikes=values["strikes"].split(",")
+                        )
+                    else:
+                        result = fetch_nifty_option_quote(option_token, **values)
                 except ValueError:
-                    self.send_json(400, {"error": "EXPIRY_STRIKE_AND_SIDE_REQUIRED"})
+                    error = "EXPIRY_AND_STRIKES_REQUIRED" if ladder else "EXPIRY_STRIKE_AND_SIDE_REQUIRED"
+                    self.send_json(400, {"error": error})
                 except OptionQuoteError as exc:
                     self.send_json(exc.status, {"error": exc.code, "ltp": None})
                 else:
-                    self.send_json(200, quote)
+                    self.send_json(200, result)
                 return
 
             if parsed.query and asset is None:

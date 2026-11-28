@@ -54,11 +54,52 @@ def _validate_selection(expiry, strike, side, now):
     return strike_price
 
 
-def _same_strike(value, strike):
-    try:
-        return Decimal(str(value)) == strike
-    except InvalidOperation:
-        return False
+def _option_contracts(token, expiry):
+    if not token:
+        raise OptionQuoteError(503, "UPSTOX_ACCESS_TOKEN_MISSING")
+    rows = _get(token, "/option/contract", {"instrument_key": UNDERLYING, "expiry_date": expiry})
+    if not isinstance(rows, list):
+        raise OptionQuoteError(502, "UPSTOX_INVALID_CONTRACTS")
+    return [
+        row for row in rows if isinstance(row, dict)
+        and row.get("underlying_key") == UNDERLYING and row.get("segment") == "NSE_FO"
+        and row.get("expiry") == expiry and row.get("instrument_type") in ("CE", "PE")
+    ]
+
+
+def _find_contract(contracts, strike, side):
+    matches = []
+    for row in contracts:
+        if row["instrument_type"] != side:
+            continue
+        try:
+            if Decimal(str(row.get("strike_price"))) == strike:
+                matches.append(row)
+        except InvalidOperation:
+            continue
+    if len(matches) > 1:
+        raise OptionQuoteError(502, "OPTION_CONTRACT_AMBIGUOUS")
+    if not matches:
+        return None
+    key = matches[0].get("instrument_key")
+    if not isinstance(key, str) or not key.startswith("NSE_FO|") or not key[7:].isdigit():
+        raise OptionQuoteError(502, "UPSTOX_INVALID_CONTRACT_KEY")
+    return matches[0]
+
+
+def _quote_by_key(token, keys):
+    payload = _get(token, "/market-quote/quotes", {"instrument_key": ",".join(keys)})
+    if not isinstance(payload, dict):
+        raise OptionQuoteError(502, "UPSTOX_INVALID_QUOTE")
+    quotes = {}
+    for row in payload.values():
+        if not isinstance(row, dict) or row.get("instrument_token") not in keys:
+            continue
+        key = row["instrument_token"]
+        if key in quotes:
+            raise OptionQuoteError(502, "UPSTOX_AMBIGUOUS_QUOTE")
+        quotes[key] = row
+    return quotes
 
 
 def _trade_time(value, now):
@@ -73,38 +114,10 @@ def _trade_time(value, now):
     return None
 
 
-def fetch_nifty_option_quote(token, *, expiry, strike, side, now=None):
-    strike_price = _validate_selection(expiry, strike, side, now or datetime.now(timezone.utc))
-    if not token:
-        raise OptionQuoteError(503, "UPSTOX_ACCESS_TOKEN_MISSING")
-
-    contracts = _get(token, "/option/contract", {"instrument_key": UNDERLYING, "expiry_date": expiry})
-    if not isinstance(contracts, list):
-        raise OptionQuoteError(502, "UPSTOX_INVALID_CONTRACTS")
-    matches = [
-        row for row in contracts if isinstance(row, dict)
-        and row.get("underlying_key") == UNDERLYING and row.get("segment") == "NSE_FO"
-        and row.get("expiry") == expiry and row.get("instrument_type") == side
-        and _same_strike(row.get("strike_price"), strike_price)
-    ]
-    if len(matches) != 1:
-        raise OptionQuoteError(404 if not matches else 502,
-                               "OPTION_CONTRACT_NOT_FOUND" if not matches else "OPTION_CONTRACT_AMBIGUOUS")
-    contract = matches[0]
-    key = contract.get("instrument_key")
-    if not isinstance(key, str) or not key.startswith("NSE_FO|") or not key[7:].isdigit():
-        raise OptionQuoteError(502, "UPSTOX_INVALID_CONTRACT_KEY")
-
-    quotes = _get(token, "/market-quote/quotes", {"instrument_key": key})
-    if not isinstance(quotes, dict):
-        raise OptionQuoteError(502, "UPSTOX_INVALID_QUOTE")
-    exact = [row for row in quotes.values() if isinstance(row, dict) and row.get("instrument_token") == key]
-    if len(exact) != 1:
-        raise OptionQuoteError(502, "UPSTOX_EXACT_CONTRACT_QUOTE_UNAVAILABLE")
-    quote = exact[0]
+def _format_quote(contract, quote, expiry, strike, side, received):
+    key = contract["instrument_key"]
     lot_size = contract.get("lot_size")
     lot_size = lot_size if type(lot_size) is int and lot_size > 0 else None
-    received = now if now is not None else datetime.now(timezone.utc)
     trade_time = _trade_time(quote.get("last_trade_time"), received)
     price = quote.get("last_price")
     available = type(price) in (int, float) and isfinite(price) and price > 0 and trade_time is not None
@@ -118,9 +131,50 @@ def fetch_nifty_option_quote(token, *, expiry, strike, side, now=None):
     return {
         "provider": "Upstox", "underlying": UNDERLYING, "instrument_key": key,
         "trading_symbol": contract.get("trading_symbol"),
-        "contract_expiry": expiry, "strike": str(strike_price), "side": side,
+        "contract_expiry": expiry, "strike": str(strike), "side": side,
         "ltp": price, "lot_size": lot_size,
         "one_lot_at_ltp": round(price * lot_size, 2) if price is not None and lot_size else None,
         "last_trade_at": trade_time.isoformat() if trade_time else None,
         "status": status, "analysis_only": True,
     }
+
+
+def fetch_nifty_option_quote(token, *, expiry, strike, side, now=None):
+    strike_price = _validate_selection(expiry, strike, side, now or datetime.now(timezone.utc))
+    contract = _find_contract(_option_contracts(token, expiry), strike_price, side)
+    if contract is None:
+        raise OptionQuoteError(404, "OPTION_CONTRACT_NOT_FOUND")
+    key = contract["instrument_key"]
+    quote = _quote_by_key(token, [key]).get(key)
+    if quote is None:
+        raise OptionQuoteError(502, "UPSTOX_EXACT_CONTRACT_QUOTE_UNAVAILABLE")
+    return _format_quote(contract, quote, expiry, strike_price, side, now or datetime.now(timezone.utc))
+
+
+def fetch_nifty_option_ladder(token, *, expiry, strikes, now=None):
+    """Return one row per requested strike with independent CE and PE quotes."""
+    if not 1 <= len(strikes) <= 40:
+        raise OptionQuoteError(400, "INVALID_NUMBER_OF_STRIKES")
+    checked_at = now or datetime.now(timezone.utc)
+    prices = sorted({_validate_selection(expiry, strike, "CE", checked_at) for strike in strikes})
+    contracts = _option_contracts(token, expiry)
+    selection = {
+        (strike, side): _find_contract(contracts, strike, side)
+        for strike in prices for side in ("CE", "PE")
+    }
+    keys = [row["instrument_key"] for row in selection.values() if row is not None]
+    if len(keys) != len(set(keys)):
+        raise OptionQuoteError(502, "UPSTOX_DUPLICATE_CONTRACT_KEY")
+    quotes = _quote_by_key(token, keys) if keys else {}
+    received = now or datetime.now(timezone.utc)
+    rows = []
+    for strike in prices:
+        row = {"strike": format(strike, "f")}
+        for side in ("CE", "PE"):
+            contract = selection[strike, side]
+            row[side] = None if contract is None else _format_quote(
+                contract, quotes.get(contract["instrument_key"], {}), expiry, strike, side, received
+            )
+        rows.append(row)
+    return {"provider": "Upstox", "contract_expiry": expiry, "checked_at": received.isoformat(),
+            "rows": rows, "analysis_only": True}

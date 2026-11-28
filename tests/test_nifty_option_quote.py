@@ -3,7 +3,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from backend.nifty_option_quote import UNDERLYING, OptionQuoteError, fetch_nifty_option_quote
+from backend.nifty_option_quote import (
+    UNDERLYING, OptionQuoteError, fetch_nifty_option_ladder, fetch_nifty_option_quote,
+)
 
 NOW = datetime(2026, 11, 27, 6, 0, tzinfo=timezone.utc)
 EXPIRY = "2026-12-01"
@@ -80,3 +82,20 @@ def test_token_rejection_is_reported_without_switching_to_spot(monkeypatch):
     with pytest.raises(OptionQuoteError, match="UPSTOX_TOKEN_REJECTED"):
         quote()
     assert len(calls) == 1
+
+
+
+def test_ladder_batches_ce_pe_and_preserves_missing_quotes(monkeypatch):
+    calls = provider(monkeypatch, price=115.25)
+    ladder = fetch_nifty_option_ladder(
+        "test-token", expiry=EXPIRY, strikes=["25600", "25700", "25600"], now=NOW
+    )
+    assert len(calls) == 2
+    assert calls[1][1]["params"]["instrument_key"] == f"{CALL},{PUT}"
+    call, put = ladder["rows"][0]["CE"], ladder["rows"][0]["PE"]
+    assert call["ltp"] == 115.25
+    assert call["one_lot_at_ltp"] == 7491.25
+    assert put["instrument_key"] == PUT
+    assert put["ltp"] is None
+    assert put["status"] == "LTP_UNAVAILABLE"
+    assert ladder["rows"][1] == {"strike": "25700", "CE": None, "PE": None}
